@@ -805,9 +805,16 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
         size_t q_act_sz = hex_round_up(tiled_act_row_size * act_nrows, 128);
         size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
 
-        size_t dst_per_hvx = (act_nrows == 1)
-                           ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                           : hvx_dst_stage_bytes;
+        const size_t hvx_dst_batch_cap = 64u * 1024u; // 64KB per HVX for batched multi-tile output staging
+        const size_t dst_per_hvx_row   = htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128);
+        size_t dst_per_hvx;
+        if (act_nrows == 1) {
+            dst_per_hvx = hex_smax(dst_per_hvx_row, hvx_dst_stage_bytes);
+        } else {
+            const uint64_t want_bytes = (uint64_t) dst_per_hvx_row * (uint64_t) act_nrows;
+            const size_t   capped     = (want_bytes < (uint64_t) hvx_dst_batch_cap) ? (size_t) want_bytes : hvx_dst_batch_cap;
+            dst_per_hvx = hex_smax(htp_mm_round_up(capped, 128), hvx_dst_stage_bytes);
+        }
 
         src0_sz    = weight_sz_per_hvx * n_hvx; // shared single-weight prefetch buffer
         act_sz     = q_act_sz;                         // quantized activation buffer
@@ -866,9 +873,16 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
                 src0_sz = tiled_vtcm_size * n_hvx;
                 act_sz  = htp_mm_round_up(q_act_row_size * act_nrows, 256);
 
-                size_t dst_per_hvx = (act_nrows == 1)
-                                   ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                                   : hvx_dst_stage_bytes;
+                const size_t hvx_dst_batch_cap = 64u * 1024u; // 64KB per HVX for batched multi-tile output staging
+                const size_t dst_per_hvx_row   = htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128);
+                size_t dst_per_hvx;
+                if (act_nrows == 1) {
+                    dst_per_hvx = hex_smax(dst_per_hvx_row, hvx_dst_stage_bytes);
+                } else {
+                    const uint64_t want_bytes = (uint64_t) dst_per_hvx_row * (uint64_t) act_nrows;
+                    const size_t   capped     = (want_bytes < (uint64_t) hvx_dst_batch_cap) ? (size_t) want_bytes : hvx_dst_batch_cap;
+                    dst_per_hvx = hex_smax(htp_mm_round_up(capped, 128), hvx_dst_stage_bytes);
+                }
                 dst_sz = dst_per_hvx * n_hvx;
                 size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
                 act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
@@ -975,17 +989,16 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         return false;
     }
 
-    size_t eff_row_size = row_size;
-    if (kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
-        eff_row_size += htp_mm_act_raw_row_size(ne10, raw_elem_size);
-    }
-
-    uint32_t m_chunk = (uint32_t) (avail_act / eff_row_size);
-    if (m_chunk > 1) {
-        m_chunk &= ~1U;
-    }
+    uint32_t m_chunk = (uint32_t) (avail_act / row_size);
     if (m_chunk > act_nrows) {
         m_chunk = act_nrows;
+    }
+    if (m_chunk > 2 && (m_chunk & 1U)) {
+        const uint32_t passes_cur  = (act_nrows + m_chunk - 1u) / m_chunk;
+        const uint32_t passes_even = (act_nrows + (m_chunk - 1u) - 1u) / (m_chunk - 1u);
+        if (passes_even == passes_cur) {
+            m_chunk &= ~1U;
+        }
     }
     if (m_chunk < 1) {
         return false;
@@ -996,16 +1009,8 @@ static inline bool htp_mm_hvx_solve_vtcm_params_ex(
         dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
     );
 
-    while (m_chunk > 2 && L.total_bytes > vtcm_budget) {
-        m_chunk -= 2;
-        htp_mm_hvx_vtcm_layout_build_ex(
-            &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false
-        );
-    }
-
-    if (m_chunk > 1 && L.total_bytes > vtcm_budget) {
-        m_chunk = 1;
+    while (m_chunk > 1 && L.total_bytes > vtcm_budget) {
+        m_chunk--;
         htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
             dst_row_size, src0_row_size, raw_elem_size, bias_row_size, scale_size, n_prefetch, false, false

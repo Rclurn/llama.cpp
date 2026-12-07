@@ -108,6 +108,45 @@ struct htp_mm_context {
     uint32_t vtcm_dst_size_per_hvx;
 };
 
+static inline void hvx_mm_flush_dst_block(
+    dma_queue * dma_q,
+    dma_addr_t  dst_base,
+    const uint8_t * vtcm_dst_ptr,
+    size_t      dst_row_size,
+    size_t      vtcm_row_stride,
+    size_t      copy_bytes,
+    uint32_t    m_cnt
+) {
+    if (copy_bytes == 0 || m_cnt == 0) {
+        return;
+    }
+    if (m_cnt == 1) {
+        dma_sync_write(dma_q, dst_base, vtcm_dst_ptr, copy_bytes);
+        return;
+    }
+    if (dst_row_size <= DMA_MAX_2D_STRIDE &&
+        vtcm_row_stride <= DMA_MAX_2D_STRIDE &&
+        copy_bytes <= DMA_MAX_2D_ROW_SIZE &&
+        m_cnt <= DMA_MAX_NROWS) {
+        dma_queue_push(dma_q, dma_make_data(dst_base, vtcm_dst_ptr),
+                       dst_row_size, vtcm_row_stride, copy_bytes, m_cnt);
+        dma_queue_pop(dma_q);
+        return;
+    }
+    // Issue async 1D writes directly on ring0 in bounded chunks instead of
+    // triggering dma_queue_push_fallback_1d (which flushes ring1 per call).
+    for (uint32_t r = 0; r < m_cnt; ++r) {
+        if (dma_queue_depth(dma_q) >= 128) {
+            dma_queue_flush(dma_q);
+        }
+        dma_queue_push(dma_q,
+                       dma_make_data(dst_base + (dma_addr_t) r * dst_row_size,
+                                     vtcm_dst_ptr + (size_t) r * vtcm_row_stride),
+                       copy_bytes, copy_bytes, copy_bytes, 1);
+    }
+    dma_queue_flush(dma_q);
+}
+
 static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     htp_matmul_preamble;
 
@@ -122,7 +161,6 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n_prefetch = kparams->n_prefetch;
     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
-    (void) n_prefetch;
 
     const size_t dst_row_size  = nb1;
     const size_t act_stride = mmctx->vtcm_act_stride;
@@ -139,6 +177,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
     uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
     uint32_t tile_row_stride = n_k_tiles_w * tile_size;
+    const uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
 
     uint32_t ct_start = src0_start_row / 32;
     uint32_t ct_end   = (src0_end_row + 31) / 32;
@@ -147,43 +186,102 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
         return;
     }
 
-    dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
-                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+    const size_t dst_tile_bytes = (size_t) 32u * dst_elem_size;
+    const uint32_t block_tiles = (uint32_t) (mmctx->vtcm_dst_size_per_hvx / ((size_t) act_nrows * dst_tile_bytes));
 
-    for (uint32_t ct = ct_start; ct < ct_end; ct++) {
-        const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
-        const float * w_scale_ptr = mmctx->vtcm_scale ? (mmctx->vtcm_scale + (size_t) ct * mmctx->scale_ct_stride) : NULL;
+    if (block_tiles >= 1) {
+        for (uint32_t b_ct = ct_start; b_ct < ct_end; b_ct += block_tiles) {
+            const uint32_t b_end = MIN(b_ct + block_tiles, ct_end);
+            const uint32_t b_cnt = b_end - b_ct;
+            const size_t vtcm_row_stride = (size_t) b_cnt * dst_tile_bytes;
 
-        int valid_rows = (int)ne0 - (int)(ct * 32);
-        valid_rows = MIN(32, MAX(0, valid_rows));
-        const size_t ct_dst_off  = (size_t) ct * 32 * dst_elem_size;
-        const size_t row_bytes   = (size_t) valid_rows * dst_elem_size;
-
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-        for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
-            const uint32_t m_cnt = MIN(32u, act_nrows - m0);
-            uint32_t r = 0;
-            for (; r + 1 < m_cnt; r += 2) {
-                const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (m0 + r + 0) * act_stride);
-                const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
-                void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
-                void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
-                mmctx->vec_dot_32x2(ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, mmctx->store_row);
+            uint32_t push_ct = b_ct;
+            for (uint32_t d = 0; d < n_prefetch && push_ct < b_end; d++, push_ct++) {
+                dma_queue_push(dma_q,
+                               dma_make_data(vtcm_src0_ptr + (size_t) d * tile_row_transfer_size_aligned,
+                                             src0_row + (dma_addr_t) push_ct * (dma_addr_t) tile_row_stride),
+                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
             }
-            for (; r < m_cnt; ++r) {
-                const uint8_t * restrict act_col = (const uint8_t *) (act_data + (m0 + r) * act_stride);
-                void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
-                mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, mmctx->store_row);
+
+            for (uint32_t ct = b_ct; ct < b_end; ct++) {
+                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+                const float * w_scale_ptr = mmctx->vtcm_scale ? (mmctx->vtcm_scale + (size_t) ct * mmctx->scale_ct_stride) : NULL;
+
+                int valid_rows = (int)ne0 - (int)(ct * 32);
+                valid_rows = MIN(32, MAX(0, valid_rows));
+                const size_t col_off = (size_t) (ct - b_ct) * dst_tile_bytes;
+
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+                uint32_t r = 0;
+                for (; r + 1 < act_nrows; r += 2) {
+                    const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (r + 0) * act_stride);
+                    const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (r + 1) * act_stride);
+                    void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * vtcm_row_stride + col_off;
+                    void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * vtcm_row_stride + col_off;
+                    mmctx->vec_dot_32x2(ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, mmctx->store_row);
+                }
+                for (; r < act_nrows; ++r) {
+                    const uint8_t * restrict act_col = (const uint8_t *) (act_data + r * act_stride);
+                    void * dst_ptr = vtcm_dst_ptr + (size_t) r * vtcm_row_stride + col_off;
+                    mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, mmctx->store_row);
+                }
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+
+                if (push_ct < b_end) {
+                    dma_queue_push(dma_q,
+                                   dma_make_data(w_tile, src0_row + (dma_addr_t) push_ct * (dma_addr_t) tile_row_stride),
+                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                    push_ct++;
+                }
             }
-            const dma_addr_t dst_addr = dst->data + (dma_addr_t) (cur_m_start + m0) * dst_row_size + ct_dst_off;
-            dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, m_cnt);
-            dma_queue_pop(dma_q);
+
+            const uint32_t blk_start_row = b_ct * 32;
+            const uint32_t blk_end_row   = MIN(b_end * 32, MIN(src0_end_row, (uint32_t) ne0));
+            if (blk_end_row > blk_start_row) {
+                const dma_addr_t dst_addr = dst->data + (dma_addr_t) cur_m_start * dst_row_size + (size_t) blk_start_row * dst_elem_size;
+                hvx_mm_flush_dst_block(dma_q, dst_addr, vtcm_dst_ptr, dst_row_size, vtcm_row_stride,
+                                       (size_t) (blk_end_row - blk_start_row) * dst_elem_size, act_nrows);
+            }
         }
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+    } else {
+        dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
+                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
 
-        if (ct + 1 < ct_end) {
-            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+        for (uint32_t ct = ct_start; ct < ct_end; ct++) {
+            const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+            const float * w_scale_ptr = mmctx->vtcm_scale ? (mmctx->vtcm_scale + (size_t) ct * mmctx->scale_ct_stride) : NULL;
+
+            int valid_rows = (int)ne0 - (int)(ct * 32);
+            valid_rows = MIN(32, MAX(0, valid_rows));
+            const size_t ct_dst_off  = (size_t) ct * 32 * dst_elem_size;
+            const size_t row_bytes   = (size_t) valid_rows * dst_elem_size;
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+            for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
+                const uint32_t m_cnt = MIN(32u, act_nrows - m0);
+                uint32_t r = 0;
+                for (; r + 1 < m_cnt; r += 2) {
+                    const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (m0 + r + 0) * act_stride);
+                    const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
+                    void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
+                    void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
+                    mmctx->vec_dot_32x2(ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, mmctx->store_row);
+                }
+                for (; r < m_cnt; ++r) {
+                    const uint8_t * restrict act_col = (const uint8_t *) (act_data + (m0 + r) * act_stride);
+                    void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
+                    mmctx->vec_dot_32x1(ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, mmctx->store_row);
+                }
+                const dma_addr_t dst_addr = dst->data + (dma_addr_t) (cur_m_start + m0) * dst_row_size + ct_dst_off;
+                dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, m_cnt);
+                dma_queue_pop(dma_q);
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+
+            if (ct + 1 < ct_end) {
+                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) (ct + 1) * tile_row_stride),
+                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+            }
         }
     }
 }
@@ -381,42 +479,100 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
             const size_t copy_bytes = (size_t) (MIN(end_row, dst->ne[0]) - start_row) * dst_elem_size;
             dma_sync_write(dma_q, dst->data + (size_t) start_row * dst_elem_size, vtcm_dst_ptr, copy_bytes);
         } else {
-            dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
-                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+            const size_t dst_tile_bytes = (size_t) 32u * dst_elem_size;
+            const uint32_t block_tiles = (uint32_t) (mmctx->vtcm_dst_size_per_hvx / ((size_t) act_nrows * dst_tile_bytes));
 
-            for (uint32_t ct = ct_start; ct < ct_end; ct++) {
-                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
-                const float * w_scale_ptr = w_scale_base ? (w_scale_base + (size_t) ct * w_scale_ct_stride) : NULL;
-                int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
-                valid_rows = MIN(32, MAX(0, valid_rows));
-                const size_t ct_dst_off = (size_t) ct * 32 * dst_elem_size;
-                const size_t row_bytes  = (size_t) valid_rows * dst_elem_size;
+            if (block_tiles >= 1) {
+                for (uint32_t b_ct = ct_start; b_ct < ct_end; b_ct += block_tiles) {
+                    const uint32_t b_end = MIN(b_ct + block_tiles, ct_end);
+                    const uint32_t b_cnt = b_end - b_ct;
+                    const size_t vtcm_row_stride = (size_t) b_cnt * dst_tile_bytes;
 
-                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-                for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
-                    const uint32_t m_cnt = MIN(32u, act_nrows - m0);
-                    uint32_t r = 0;
-                    for (; r + 1 < m_cnt; r += 2) {
-                        const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (m0 + r + 0) * act_stride);
-                        const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
-                        void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
-                        void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
-                        mmctx->vec_dot_32x2_nx[widx](ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
+                    uint32_t push_ct = b_ct;
+                    for (uint32_t d = 0; d < n_prefetch && push_ct < b_end; d++, push_ct++) {
+                        dma_queue_push(dma_q,
+                                       dma_make_data(vtcm_weight_ptr + (size_t) d * tile_row_transfer_size_aligned,
+                                                     src_w_row + (dma_addr_t) push_ct * (dma_addr_t) tile_row_stride),
+                                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
                     }
-                    for (; r < m_cnt; ++r) {
-                        const uint8_t * restrict act_col = (const uint8_t *) (act_data + (m0 + r) * act_stride);
-                        void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
-                        mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
+
+                    for (uint32_t ct = b_ct; ct < b_end; ct++) {
+                        const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+                        const float * w_scale_ptr = w_scale_base ? (w_scale_base + (size_t) ct * w_scale_ct_stride) : NULL;
+                        int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
+                        valid_rows = MIN(32, MAX(0, valid_rows));
+                        const size_t col_off = (size_t) (ct - b_ct) * dst_tile_bytes;
+
+                        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+                        uint32_t r = 0;
+                        for (; r + 1 < act_nrows; r += 2) {
+                            const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (r + 0) * act_stride);
+                            const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (r + 1) * act_stride);
+                            void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * vtcm_row_stride + col_off;
+                            void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * vtcm_row_stride + col_off;
+                            mmctx->vec_dot_32x2_nx[widx](ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
+                        }
+                        for (; r < act_nrows; ++r) {
+                            const uint8_t * restrict act_col = (const uint8_t *) (act_data + r * act_stride);
+                            void * dst_ptr = vtcm_dst_ptr + (size_t) r * vtcm_row_stride + col_off;
+                            mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
+                        }
+                        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+
+                        if (push_ct < b_end) {
+                            dma_queue_push(dma_q,
+                                           dma_make_data(w_tile, src_w_row + (dma_addr_t) push_ct * (dma_addr_t) tile_row_stride),
+                                           aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                            push_ct++;
+                        }
                     }
-                    const dma_addr_t dst_addr = dst->data + (dma_addr_t) m0 * dst_row_size + ct_dst_off;
-                    dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, m_cnt);
-                    dma_queue_pop(dma_q);
+
+                    const uint32_t blk_start_row = b_ct * 32;
+                    const uint32_t blk_end_row   = MIN(b_end * 32, MIN(end_row, (uint32_t) dst->ne[0]));
+                    if (blk_end_row > blk_start_row) {
+                        const dma_addr_t dst_addr = dst->data + (size_t) blk_start_row * dst_elem_size;
+                        hvx_mm_flush_dst_block(dma_q, dst_addr, vtcm_dst_ptr, dst_row_size, vtcm_row_stride,
+                                               (size_t) (blk_end_row - blk_start_row) * dst_elem_size, act_nrows);
+                    }
                 }
-                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+            } else {
+                dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
+                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
 
-                if (ct + 1 < ct_end) {
-                    dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) (ct + 1) * tile_row_stride),
-                                   aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                for (uint32_t ct = ct_start; ct < ct_end; ct++) {
+                    const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+                    const float * w_scale_ptr = w_scale_base ? (w_scale_base + (size_t) ct * w_scale_ct_stride) : NULL;
+                    int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
+                    valid_rows = MIN(32, MAX(0, valid_rows));
+                    const size_t ct_dst_off = (size_t) ct * 32 * dst_elem_size;
+                    const size_t row_bytes  = (size_t) valid_rows * dst_elem_size;
+
+                    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+                    for (uint32_t m0 = 0; m0 < act_nrows; m0 += 32) {
+                        const uint32_t m_cnt = MIN(32u, act_nrows - m0);
+                        uint32_t r = 0;
+                        for (; r + 1 < m_cnt; r += 2) {
+                            const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (m0 + r + 0) * act_stride);
+                            const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (m0 + r + 1) * act_stride);
+                            void * dst_ptr0 = vtcm_dst_ptr + (size_t) (r + 0) * 128;
+                            void * dst_ptr1 = vtcm_dst_ptr + (size_t) (r + 1) * 128;
+                            mmctx->vec_dot_32x2_nx[widx](ne10, dst_ptr0, dst_ptr1, w_tile, act_col0, act_col1, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
+                        }
+                        for (; r < m_cnt; ++r) {
+                            const uint8_t * restrict act_col = (const uint8_t *) (act_data + (m0 + r) * act_stride);
+                            void * dst_ptr = vtcm_dst_ptr + (size_t) r * 128;
+                            mmctx->vec_dot_32x1_nx[widx](ne10, dst_ptr, w_tile, act_col, valid_rows, w_scale_ptr, store_row);
+                        }
+                        const dma_addr_t dst_addr = dst->data + (dma_addr_t) m0 * dst_row_size + ct_dst_off;
+                        dma_queue_push(dma_q, dma_make_data(dst_addr, vtcm_dst_ptr), dst_row_size, 128, row_bytes, m_cnt);
+                        dma_queue_pop(dma_q);
+                    }
+                    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
+
+                    if (ct + 1 < ct_end) {
+                        dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) (ct + 1) * tile_row_stride),
+                                       aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+                    }
                 }
             }
         }
