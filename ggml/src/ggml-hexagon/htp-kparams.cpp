@@ -418,6 +418,7 @@ static bool htp_kparams_solve_flash_attn(
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
+        const bool has_hmx_fp16 = htp_session_has_hmx_fp16(sess);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
         const bool has_mask       = (mask != nullptr);
@@ -435,7 +436,8 @@ static bool htp_kparams_solve_flash_attn(
         lp.mask_broadcast = mask_broadcast;
         lp.has_sinks      = (sinks != nullptr);
 
-        if (hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
+        if ((use_w8a8 || has_hmx_fp16) &&
+            hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size) == 0 &&
             (nek1 + lp.Bc - 1) / lp.Bc <= FA_MAX_KV_BLOCKS) {
             const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
             kparams->kernel_type = lp.kernel_type;
@@ -623,6 +625,7 @@ static bool htp_kparams_solve_gated_delta_net(
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
                              (htp_session_n_hmx(sess) > 0) &&
+                             htp_session_has_hmx_fp16(sess) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -815,7 +818,7 @@ static bool htp_kparams_solve_hmx_mm(
         m_for_solver          = (int) std::max(m_dev0, m_last);
         m_for_solver_padded   = hex_round_up(std::max(m_for_solver, 32), 32);
     }
-    const bool pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
+    bool       pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
     const bool is_batched_val = is_matmul_id ? false : is_batched;
     const int  group_size     = (ne02 > 0 ? ne12 / ne02 : 1);
 
@@ -825,6 +828,7 @@ static bool htp_kparams_solve_hmx_mm(
     bool use_grouped = false;
     int act_hvx_selected = 0;
 
+    const bool     has_hmx_fp16    = htp_session_has_hmx_fp16(sess);
     const uint8_t  f16_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_F16_BATCHED : HTP_MM_KERNEL_HMX_F16_2D;
     uint8_t        kernel_type     = f16_kernel_type;
     const uint32_t min_k           = htp_hmx_w8a8_min_k((int) wtype);
@@ -833,6 +837,10 @@ static bool htp_kparams_solve_hmx_mm(
     if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 &&
         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
         kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
+    }
+
+    if (!htp_mm_kernel_is_hmx_w8a8(kernel_type) && !has_hmx_fp16) {
+        return false;
     }
 
     // unscaled NVFP4/F8_E4M3 weights can overflow FP16 HMX accumulation
@@ -851,17 +859,16 @@ static bool htp_kparams_solve_hmx_mm(
     const size_t norm_size = has_norm ? htp_mm_fused_norm_vtcm_bytes((uint32_t) ne00_padded) : 0;
     size_t bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
     const size_t res_out_elem_size = dst ? ggml_type_size(dst->type) : sizeof(float);
-    if (!is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
+    if (has_hmx_fp16 && !is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
         if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, m_for_solver, group_size, n_hvx, pipeline, bias_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
             use_grouped = true;
         }
     }
 
     if (!use_grouped) {
-        // HMX 2D DMA-writes output slices per (mc, nc) chunk and streams 2D residual slices when pipelined.
-        const size_t res_in_elem_size  = (pipeline && !is_matmul_id && bias_is_2d) ? ggml_type_size(bias->type) : 0;
-        if (res_in_elem_size > 0) {
-            bias_size = 0;
+        // Enable W8A8 DMA/HVX/HMX pipelining for all HMX-eligible m (with non-pipelined VTCM fallback).
+        if (htp_mm_kernel_is_hmx_w8a8(kernel_type)) {
+            pipeline = !is_matmul_id;
         }
 
         int m_id_rows = 0;
@@ -875,28 +882,41 @@ static bool htp_kparams_solve_hmx_mm(
             m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
         }
         const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
-        // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
-        const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
-        if (is_glu) {
-            if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
-                    kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
-                    if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
+        const size_t raw_bias_size = bias_size;
+
+        auto solve_2d = [&](uint8_t kt, bool pipe, size_t * bias_sz_out) -> bool {
+            // HMX 2D DMA-writes output slices per (mc, nc) chunk and streams 2D residual slices when pipelined.
+            size_t cur_bias_size = raw_bias_size;
+            const size_t res_in_elem_size = (pipe && !is_matmul_id && bias_is_2d) ? ggml_type_size(bias->type) : 0;
+            if (res_in_elem_size > 0) {
+                cur_bias_size = 0;
             }
-        } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
-                kernel_type = f16_kernel_type;
-                if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                    return false;
-                }
+            // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
+            const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kt) ? kt : HTP_MM_KERNEL_HMX_F16_2D;
+            bool ok = false;
+            if (is_glu) {
+                ok = htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipe, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size);
             } else {
-                return false;
+                ok = htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipe, is_matmul_id, aligned_tile_size, cur_bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size);
             }
+            if (ok) {
+                *bias_sz_out = cur_bias_size;
+            }
+            return ok;
+        };
+
+        bool solved = solve_2d(kernel_type, pipeline, &bias_size);
+        if (!solved && pipeline && htp_mm_kernel_is_hmx_w8a8(kernel_type)) {
+            pipeline = false;
+            solved = solve_2d(kernel_type, false, &bias_size);
+        }
+        if (!solved && has_hmx_fp16 && htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+            kernel_type = is_glu ? HTP_MM_KERNEL_HMX_F16_2D : f16_kernel_type;
+            pipeline = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
+            solved = solve_2d(kernel_type, pipeline, &bias_size);
+        }
+        if (!solved) {
+            return false;
         }
     }
 
@@ -3004,6 +3024,7 @@ static bool htp_kparams_solve_ssm_scan(
 
     const bool can_use_hmx = (opt_ssm_select >= 2) &&
                              (htp_session_n_hmx(sess) > 0) &&
+                             htp_session_has_hmx_fp16(sess) &&
                              (n_tokens >= HTP_SSM_SCAN_HMX_TOKEN_TILE) &&
                              (n_a == 1) &&
                              (K == 1) &&
@@ -4853,7 +4874,7 @@ static bool htp_kparams_conv2d_win(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (htp_session_n_hmx(sess) == 0 || !htp_session_has_hmx_fp16(sess)) {
         return false;
     }
 
@@ -5162,7 +5183,7 @@ static bool htp_kparams_conv2d_tiled(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (htp_session_n_hmx(sess) == 0 || !htp_session_has_hmx_fp16(sess)) {
         return false;
     }
 
@@ -5997,7 +6018,7 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     kparams->div_n_head = init_fastdiv_values(n_head);
     kparams->div_m_ne3  = init_fastdiv_values((uint32_t) m->ne[3]);
 
-    if (opt_li_select >= 2 && htp_session_n_hmx(sess) > 0 && D % HMX_FP16_TILE_N_COLS == 0) {
+    if (opt_li_select >= 2 && htp_session_n_hmx(sess) > 0 && htp_session_has_hmx_fp16(sess) && D % HMX_FP16_TILE_N_COLS == 0) {
         const uint32_t n_hvx     = htp_session_n_hvx(sess);
         const uint32_t n_stream  = q->ne[3];
         const uint32_t n_dot     = D / HMX_FP16_TILE_N_COLS;

@@ -87,6 +87,7 @@ int    opt_arch       = 0; // autodetect
 size_t opt_ndev       = 1;
 size_t opt_nhvx       = 0; // use all
 int    opt_nhmx       = 1; // when set, enable HMX; when 0, use HVX only
+int    opt_hmx_fp16   = -1; // -1 = auto-probe, 0 = force off, 1 = force on
 size_t opt_vtcm_size  = 0; // VTCM size override in bytes; 0 = auto-detect
 size_t opt_vmem       = HTP_OP_MAX_VMEM_DEFAULT;  // max available va space for buffer mappings
 int    opt_etm        = 0;
@@ -329,6 +330,7 @@ struct ggml_hexagon_session {
     uint32_t n_threads   = 0;
     uint32_t n_hvx       = 0;
     uint32_t n_hmx       = 0;
+    bool     hmx_fp16    = false;
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
     uint32_t fence_seq   = 0;
@@ -398,6 +400,7 @@ const char * htp_session_name(const struct ggml_hexagon_session * sess) { return
 size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { return htp_vtcm_usable_size(sess->vtcm_size); }
 uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess) { return sess->n_hvx; }
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return sess->n_hmx; }
+bool         htp_session_has_hmx_fp16(const struct ggml_hexagon_session * sess) { return sess->hmx_fp16; }
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess) { return sess->mdev.count; }
 
 // ** backend buffers
@@ -2480,14 +2483,25 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
 
     // Start dspqueue/opbatch processing
+    uint32_t hw_hmx_fp16 = 0;
     err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
-                          (uint32_t) opt_power_mode);
+                          (uint32_t) opt_power_mode, &hw_hmx_fp16);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
     }
     this->valid_iface = true;
+    if (this->n_hmx == 0) {
+        this->hmx_fp16 = false;
+    } else if (opt_hmx_fp16 >= 0) {
+        this->hmx_fp16 = (opt_hmx_fp16 != 0);
+    } else {
+        this->hmx_fp16 = (hw_hmx_fp16 != 0);
+    }
     GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
+    GGML_LOG_INFO("ggml-hex: %s HMX FP16: %s%s\n", this->c_name(),
+                  this->hmx_fp16 ? "supported" : "unsupported",
+                  (this->n_hmx > 0 && !this->hmx_fp16) ? " (using INT8 HMX + HVX fallback)" : "");
 
     if (opt_profile) {
         htp_iface_pmu_conf pmu_conf{};
@@ -3676,6 +3690,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
     const char * str_nhvx     = getenv("GGML_HEXAGON_NHVX");
     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
+    const char * str_hmx_fp16 = getenv("GGML_HEXAGON_HMX_FP16");
     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
     const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
@@ -3735,7 +3750,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
-    opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : (htpdrv_has_read_noblock() ? 50 : 0);
+    // On Hexagon < v79 (e.g. v73/v75), HAP_set_ddr_perf_mode() is unavailable; sleeping after the
+    // 50 ms hybrid poll budget allows HLOS memlat/bwmon governors to drop LPDDR5 from peak to floor
+    // mid-opbatch whenever a batched/speculative opbatch exceeds 50 ms. Default to continuous polling
+    // on < v79 when non-blocking reads are available (still overridable via GGML_HEXAGON_OPPOLL).
+    const int default_oppoll = htpdrv_has_read_noblock() ? (opt_arch < 79 ? 1 : 50) : 0;
+    opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : default_oppoll;
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
     opt_oplower   = str_oplower  ? (atoi(str_oplower) != 0 ? 1 : 0)       : opt_oplower;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
@@ -3751,6 +3771,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+    opt_hmx_fp16  = str_hmx_fp16 ? atoi(str_hmx_fp16)                     : opt_hmx_fp16;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
     opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;

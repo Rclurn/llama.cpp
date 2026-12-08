@@ -20,6 +20,7 @@
 #include "dma-proxy.h"
 #include "dma-queue.h"
 #include "hmx-queue.h"
+#include "hmx-utils.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -439,7 +440,85 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
 #undef HTP_POWER_PROFILE_ENTRY
 
-AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
+struct hmx_fp16_probe_args {
+    const void * act;
+    const void * wt;
+    const void * scl;
+    void *       out;
+};
+
+static void hmx_fp16_probe_worker(const htp_thread_t * th, void * data) {
+    (void) th;
+    const struct hmx_fp16_probe_args * p = (const struct hmx_fp16_probe_args *) data;
+    asm volatile(
+        HMX_CLRACC_F16()
+        HMX_SET_BIAS("%3")
+        HMX_LOAD_MPY_F16("%1", "%2", "%0")
+        HMX_STORE_AFTER_F16("%4", "%5")
+        :: "r"(HMX_FP16_TILE_SIZE - 1), "r"(p->act), "r"(p->wt), "r"(p->scl), "r"(p->out), "r"(0)
+        : "memory"
+    );
+}
+
+static uint32_t hmx_probe_fp16_support(struct htp_context * ctx) {
+    if (!ctx->hmx_enabled || !ctx->hmx_queue || ctx->vtcm_size < 4 * HMX_FP16_TILE_SIZE) {
+        return 0;
+    }
+    vtcm_acquire(ctx);
+
+    uint8_t *           base = ctx->vtcm_base;
+    volatile uint16_t * act  = (volatile uint16_t *) (base + 0 * HMX_FP16_TILE_SIZE);
+    volatile uint16_t * wt   = (volatile uint16_t *) (base + 1 * HMX_FP16_TILE_SIZE);
+    volatile uint16_t * out  = (volatile uint16_t *) (base + 2 * HMX_FP16_TILE_SIZE);
+    volatile uint32_t * scl  = (volatile uint32_t *) (base + 3 * HMX_FP16_TILE_SIZE);
+
+    for (uint32_t i = 0; i < HMX_FP16_TILE_N_ELMS; ++i) {
+        act[i] = 0x3c00u; // 1.0 in FP16
+        wt[i]  = 0x3c00u; // 1.0 in FP16
+        out[i] = 0x0000u;
+    }
+    // Match hmx_init_column_scales(scl, Q6_V_vsplat_R(0x3c00)):
+    // first 128B (32 uint32) = 0x00003c00 (scale=1.0, bias=0.0), next 128B = 0
+    for (uint32_t i = 0; i < 32; ++i) {
+        scl[i]      = 0x00003c00u;
+        scl[i + 32] = 0x00000000u;
+    }
+    // Flush scalar writes out of D-cache and invalidate stale lines so HMX sees initialized VTCM
+    qurt_mem_cache_clean((qurt_addr_t) base, 4 * HMX_FP16_TILE_SIZE, QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
+
+    struct hmx_fp16_probe_args args = {
+        .act = (const void *) act,
+        .wt  = (const void *) wt,
+        .scl = (const void *) scl,
+        .out = (void *) out,
+    };
+    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_fp16_probe_worker, &args));
+    hmx_queue_flush(ctx->hmx_queue);
+    hmx_queue_suspend(ctx->hmx_queue);
+    hmx_queue_flush(ctx->hmx_queue);
+
+    // Invalidate D-cache for `out` before scalar readback of HMX VTCM stores
+    qurt_mem_cache_clean((qurt_addr_t) out, HMX_FP16_TILE_SIZE, QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+
+    // 32x32 ones * ones = 32.0 (FP16 0x5000) in every element
+    uint32_t ok = 1;
+    for (uint32_t i = 0; i < HMX_FP16_TILE_N_ELMS; ++i) {
+        if (out[i] != 0x5000u) {
+            ok = 0;
+            break;
+        }
+    }
+    FARF(ALWAYS, "hmx-fp16 probe: out[0..3]=0x%04x 0x%04x 0x%04x 0x%04x -> %u",
+         (unsigned) out[0], (unsigned) out[1], (unsigned) out[2], (unsigned) out[3], (unsigned) ok);
+
+    vtcm_release(ctx);
+    return ok;
+}
+
+AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode, uint32_t * hmx_fp16) {
+    if (hmx_fp16) {
+        *hmx_fp16 = 0;
+    }
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h) {
         return AEE_EBADPARM;
@@ -703,6 +782,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
     void * dp_ptr  = (void *) ((uintptr_t) block + offset_dma_proxy);
     ctx->dma_proxy = dma_proxy_init(dp_ptr, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE, ctx->dma, ctx->trace);
+
+    uint32_t fp16_ok = hmx_probe_fp16_support(ctx);
+    if (hmx_fp16) {
+        *hmx_fp16 = fp16_ok;
+    }
 
     ctx->main_stack = NULL;
     ctx->main_thread = 0;
